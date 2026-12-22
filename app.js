@@ -1,8 +1,8 @@
 import http from "node:http";
 
 const PORT = process.env.PORT || 3000;
-const OPENXBL_API_KEY = process.env.OPENXBL_API_KEY || "";
-let OPENXBL_XUID = process.env.OPENXBL_XUID || "";
+const OPENXBL_API_KEY = (process.env.OPENXBL_API_KEY || "").trim().replace(/^['"]|['"]$/g, "");
+let OPENXBL_XUID = (process.env.OPENXBL_XUID || "").trim();
 
 const HUNTER_GAMERTAGS = (process.env.OPENXBL_HUNTERS || "Stallion83,Major Nelson")
   .split(",")
@@ -39,7 +39,7 @@ async function safeFetchJson(url, options = {}) {
     const text = await r.text();
     let data = null;
     try { data = JSON.parse(text); } catch {}
-    return { ok: r.ok, status: r.status, data };
+    return { ok: r.ok, status: r.status, data, rawText: text.slice(0, 200) };
   } catch (err) {
     return { ok: false, status: 0, data: null, error: err.message };
   }
@@ -115,7 +115,7 @@ async function syncXboxCatalog() {
     if (res.ok && Array.isArray(res.data) && res.data.length) {
       xboxCatalog = res.data;
       xboxUpdatedAt = Date.now();
-      console.log(`Catálogo Xbox/PC v3.2 listo: ${res.data.length} títulos.`);
+      console.log(`Catálogo Xbox/PC v3.3 listo: ${res.data.length} títulos.`);
       return true;
     }
   }
@@ -131,25 +131,49 @@ async function xblFetch(url) {
   });
 }
 
-async function getOwnXuid() {
-  if (OPENXBL_XUID || !OPENXBL_API_KEY) return OPENXBL_XUID;
+function extractXuid(d) {
+  if (!d) return "";
+  return String(
+    d.xuid ||
+    d.id ||
+    d.user?.xuid ||
+    d.profileUsers?.[0]?.id ||
+    d.people?.[0]?.xuid ||
+    d.content?.xuid ||
+    ""
+  );
+}
+
+async function getOwnXuidInfo() {
+  if (OPENXBL_XUID) return { xuid: OPENXBL_XUID, status: 200, msg: "OK (env/cached)" };
+  if (!OPENXBL_API_KEY) return { xuid: "", status: 0, msg: "Sin OPENXBL_API_KEY" };
+
   const res = await xblFetch("https://api.xbl.io/v2/account");
-  const id = res.data?.profileUsers?.[0]?.id;
-  if (id) OPENXBL_XUID = String(id);
-  return OPENXBL_XUID;
+  const id = extractXuid(res.data);
+  if (id) OPENXBL_XUID = id;
+
+  return {
+    xuid: OPENXBL_XUID,
+    status: res.status,
+    msg: res.data?.message || res.data?.error || (res.ok && !id ? "Campos recibidos: " + Object.keys(res.data || {}).join(",") : res.rawText || "")
+  };
 }
 
 async function getHunterXuid(gamertag) {
   if (hunterCache.has(gamertag)) return hunterCache.get(gamertag);
-  const res = await xblFetch(`https://api.xbl.io/v2/player/gamertag/${encodeURIComponent(gamertag)}`);
-  const id = res.data?.people?.[0]?.xuid || res.data?.profileUsers?.[0]?.id || null;
-  hunterCache.set(gamertag, id ? String(id) : null);
+
+  let res = await xblFetch(`https://api.xbl.io/v2/friends/search?gt=${encodeURIComponent(gamertag)}`);
+  let id = extractXuid(res.data);
+
+  if (!id) {
+    res = await xblFetch(`https://api.xbl.io/v2/player/gamertag/${encodeURIComponent(gamertag)}`);
+    id = extractXuid(res.data);
+  }
+
+  hunterCache.set(gamertag, id || null);
   return hunterCache.get(gamertag);
 }
 
-// URL oficial verificada de OpenXBL:
-// Xbox One/Series/PC: /v2/achievements/player/{xuid}/{titleId} (SIN /title/)
-// Xbox 360:           /v2/achievements/x360/{xuid}/title/{titleId}
 async function fetchXblTitleForXuid(xuid, titleId, is360Only) {
   const endpoint = is360Only
     ? `https://api.xbl.io/v2/achievements/x360/${xuid}/title/${titleId}`
@@ -157,7 +181,8 @@ async function fetchXblTitleForXuid(xuid, titleId, is360Only) {
   const res = await xblFetch(endpoint);
   return {
     list: res.ok ? (res.data?.achievements || []) : [],
-    status: res.status
+    status: res.status,
+    msg: res.data?.message || res.data?.error || ""
   };
 }
 
@@ -229,27 +254,29 @@ async function getOpenXblAchievements(titleId, devices = []) {
   if (cached && Date.now() - cached.savedAt < CACHE_TTL) return cached.data;
 
   const is360Only = devices.includes("Xbox360") && !devices.includes("XboxOne") && !devices.includes("XboxSeries");
-  let bestList = [], bestTag = null, bestUnlocked = -1, lastHttp = 200;
+  let bestList = [], bestTag = null, bestUnlocked = -1, lastHttp = 200, lastMsg = "";
 
-  const ownXuid = await getOwnXuid();
-  if (ownXuid) {
-    const res = await fetchXblTitleForXuid(ownXuid, titleId, is360Only);
+  const ownInfo = await getOwnXuidInfo();
+  lastHttp = ownInfo.status;
+  lastMsg = ownInfo.msg;
+
+  if (ownInfo.xuid) {
+    const res = await fetchXblTitleForXuid(ownInfo.xuid, titleId, is360Only);
     lastHttp = res.status;
+    if (res.msg) lastMsg = res.msg;
     if (res.list.length) {
       bestList = res.list;
       bestUnlocked = countUnlocked(res.list);
       bestTag = "Tu perfil";
     }
-  } else {
-    lastHttp = 401;
   }
 
   if (!bestList.length || bestUnlocked < Math.max(3, Math.floor(bestList.length * 0.4))) {
     for (const gt of HUNTER_GAMERTAGS) {
       const hXuid = await getHunterXuid(gt);
-      if (!hXuid || hXuid === ownXuid) continue;
+      if (!hXuid || hXuid === ownInfo.xuid) continue;
       const res = await fetchXblTitleForXuid(hXuid, titleId, is360Only);
-      if (res.status !== 200 && lastHttp === 200) lastHttp = res.status;
+      if (res.status !== 200 && lastHttp === 200) { lastHttp = res.status; lastMsg = res.msg; }
       const unlocked = countUnlocked(res.list);
       if (res.list.length && unlocked > bestUnlocked) {
         bestList = res.list;
@@ -261,10 +288,8 @@ async function getOpenXblAchievements(titleId, devices = []) {
   }
 
   if (!bestList.length) {
-    let diag = `OpenXBL devolvió 0 logros para TitleId ${titleId} (HTTP ${lastHttp}).`;
-    if (lastHttp === 401) diag = "OpenXBL rechazó tu OPENXBL_API_KEY (HTTP 401). Revísala en Render → Environment.";
-    else if (lastHttp === 429) diag = "Límite horario de OpenXBL alcanzado (HTTP 429). Espera unos minutos.";
-    else if (lastHttp === 404) diag = `Xbox Live devolvió HTTP 404 para el TitleId ${titleId}.`;
+    const extra = lastMsg ? ` (${lastMsg})` : "";
+    const diag = `OpenXBL HTTP ${lastHttp} para TitleId ${titleId}${extra}`;
     return { achievements: [], usedRealSession: false, refGamertag: null, diag };
   }
 
@@ -389,6 +414,18 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // Ruta rápida para probar OpenXBL sin exponer tu clave
+  if (path === "/api/xbl-test") {
+    const own = await getOwnXuidInfo();
+    return sendJson(res, 200, {
+      hasKey: Boolean(OPENXBL_API_KEY),
+      keyPrefix: OPENXBL_API_KEY ? OPENXBL_API_KEY.slice(0, 4) + "..." : "",
+      ownXuidFound: Boolean(own.xuid),
+      accountStatus: own.status,
+      accountMsg: own.msg
+    });
+  }
+
   if (path === "/api/sync") {
     if (req.method === "POST") await syncXboxCatalog();
     return sendJson(res, 200, { count: xboxCatalog.length, updatedAt: xboxUpdatedAt, openXblActive: Boolean(OPENXBL_API_KEY) });
@@ -438,7 +475,6 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, results.slice(0, 25));
   }
 
-  // RUTA XBOX ESTRICTA: NUNCA devuelve logros de Steam mezclados
   if (path.startsWith("/api/xbox/")) {
     const tid = path.split("/").pop();
     const item = xboxCatalog.find(x => String(x.TitleId) === String(tid)) || {
@@ -458,9 +494,7 @@ const server = http.createServer(async (req, res) => {
     ]);
 
     let steamCount = 0;
-    if (appid) {
-      try { steamCount = (await getSteamAchievements(appid)).totalAchievements; } catch {}
-    }
+    if (appid) { try { steamCount = (await getSteamAchievements(appid)).totalAchievements; } catch {} }
 
     const rawImg = item.DisplayImageHighQuality || item.DisplayImage || "";
     const lastRealHour = xblData.achievements.filter(a => a.realHours != null).pop()?.realHours;
@@ -487,7 +521,6 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // RUTA STEAM ESTRICTA
   if (path.startsWith("/api/steam/")) {
     const appid = Number.parseInt(path.split("/").pop(), 10);
     if (!appid) return sendJson(res, 400, { error: "AppID inválido" });
@@ -531,7 +564,7 @@ const HTML_PAGE = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Xbox & Steam Roadmap v3.2</title>
+  <title>Xbox & Steam Roadmap v3.3</title>
   <style>
     :root { --bg:#070a0f; --panel:#101622; --panel2:#172030; --border:#243147; --green:#107c10; --neon:#2ecc71; --blue:#38bdf8; --purple:#a855f7; --amber:#f59e0b; --text:#f1f5f9; --muted:#94a3b8; }
     * { box-sizing:border-box; margin:0; padding:0; }
@@ -619,7 +652,7 @@ const HTML_PAGE = `<!DOCTYPE html>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand"><div class="orb">X</div><span>Xbox & Steam Roadmap</span><span class="ver-badge">v3.2</span></div>
+      <div class="brand"><div class="orb">X</div><span>Xbox & Steam Roadmap</span><span class="ver-badge">v3.3</span></div>
       <div class="search-group">
         <select id="genFilter" class="gen-select">
           <option value="all">Todas las Gen</option>
@@ -873,4 +906,4 @@ const HTML_PAGE = `<!DOCTYPE html>
 </html>`;
 
 syncXboxCatalog();
-server.listen(PORT, () => console.log(`Web v3.2 lista en http://localhost:${PORT}`));
+server.listen(PORT, () => console.log(`Web v3.3 lista en http://localhost:${PORT}`));
