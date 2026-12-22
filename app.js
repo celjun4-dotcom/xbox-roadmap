@@ -115,20 +115,26 @@ async function syncXboxCatalog() {
     if (res.ok && Array.isArray(res.data) && res.data.length) {
       xboxCatalog = res.data;
       xboxUpdatedAt = Date.now();
-      console.log(`Catálogo Xbox/PC v3.3 listo: ${res.data.length} títulos.`);
+      console.log(`Catálogo Xbox/PC v3.4 listo: ${res.data.length} títulos.`);
       return true;
     }
   }
   return false;
 }
 
+// Desempaqueta automáticamente { content: { ... }, code: 200 } de OpenXBL v2
 async function xblFetch(url) {
-  return safeFetchJson(url, {
+  const res = await safeFetchJson(url, {
     headers: {
       "X-Authorization": OPENXBL_API_KEY,
+      "Accept": "application/json",
       "Accept-Language": "es-ES"
     }
   });
+  const unwrapped = (res.data && res.data.content !== undefined && res.data.content !== null)
+    ? res.data.content
+    : res.data;
+  return { ...res, raw: res.data, data: unwrapped };
 }
 
 function extractXuid(d) {
@@ -139,14 +145,13 @@ function extractXuid(d) {
     d.user?.xuid ||
     d.profileUsers?.[0]?.id ||
     d.people?.[0]?.xuid ||
-    d.content?.xuid ||
     ""
   );
 }
 
 async function getOwnXuidInfo() {
-  if (OPENXBL_XUID) return { xuid: OPENXBL_XUID, status: 200, msg: "OK (env/cached)" };
-  if (!OPENXBL_API_KEY) return { xuid: "", status: 0, msg: "Sin OPENXBL_API_KEY" };
+  if (OPENXBL_XUID) return { xuid: OPENXBL_XUID, status: 200, msg: "OK", keys: [] };
+  if (!OPENXBL_API_KEY) return { xuid: "", status: 0, msg: "Sin OPENXBL_API_KEY", keys: [] };
 
   const res = await xblFetch("https://api.xbl.io/v2/account");
   const id = extractXuid(res.data);
@@ -155,16 +160,21 @@ async function getOwnXuidInfo() {
   return {
     xuid: OPENXBL_XUID,
     status: res.status,
-    msg: res.data?.message || res.data?.error || (res.ok && !id ? "Campos recibidos: " + Object.keys(res.data || {}).join(",") : res.rawText || "")
+    keys: res.data && typeof res.data === "object" ? Object.keys(res.data) : [],
+    msg: res.raw?.message || res.data?.message || res.data?.error || ""
   };
 }
 
 async function getHunterXuid(gamertag) {
   if (hunterCache.has(gamertag)) return hunterCache.get(gamertag);
 
-  let res = await xblFetch(`https://api.xbl.io/v2/friends/search?gt=${encodeURIComponent(gamertag)}`);
+  let res = await xblFetch(`https://api.xbl.io/v2/friends/search/${encodeURIComponent(gamertag)}`);
   let id = extractXuid(res.data);
 
+  if (!id) {
+    res = await xblFetch(`https://api.xbl.io/v2/friends/search?gt=${encodeURIComponent(gamertag)}`);
+    id = extractXuid(res.data);
+  }
   if (!id) {
     res = await xblFetch(`https://api.xbl.io/v2/player/gamertag/${encodeURIComponent(gamertag)}`);
     id = extractXuid(res.data);
@@ -174,15 +184,43 @@ async function getHunterXuid(gamertag) {
   return hunterCache.get(gamertag);
 }
 
+function extractAchList(d) {
+  if (!d) return [];
+  if (Array.isArray(d)) return d;
+  return d.achievements || d.titles?.[0]?.achievements || [];
+}
+
+async function fetchXblByTitleId(titleId) {
+  let all = [];
+  let token = null;
+  let lastStatus = 200;
+  let lastMsg = "";
+
+  for (let page = 0; page < 4; page++) {
+    const url = token
+      ? `https://api.xbl.io/v2/achievements/title/${titleId}/${encodeURIComponent(token)}`
+      : `https://api.xbl.io/v2/achievements/title/${titleId}`;
+    const res = await xblFetch(url);
+    lastStatus = res.status;
+    if (res.raw?.message) lastMsg = res.raw.message;
+    if (!res.ok) break;
+    const list = extractAchList(res.data);
+    all = all.concat(list);
+    token = res.data?.pagingInfo?.continuationToken || null;
+    if (!token || !list.length) break;
+  }
+  return { list: all, status: lastStatus, msg: lastMsg };
+}
+
 async function fetchXblTitleForXuid(xuid, titleId, is360Only) {
   const endpoint = is360Only
     ? `https://api.xbl.io/v2/achievements/x360/${xuid}/title/${titleId}`
     : `https://api.xbl.io/v2/achievements/player/${xuid}/${titleId}`;
   const res = await xblFetch(endpoint);
   return {
-    list: res.ok ? (res.data?.achievements || []) : [],
+    list: res.ok ? extractAchList(res.data) : [],
     status: res.status,
-    msg: res.data?.message || res.data?.error || ""
+    msg: res.raw?.message || res.data?.message || ""
   };
 }
 
@@ -193,13 +231,19 @@ function countUnlocked(list) {
 function buildXboxRoadmap(rawList, refGamertag) {
   const withTime = [];
   const withoutTime = [];
+  let detectedTitle = "";
+  let totalGS = 0;
 
   for (const a of rawList) {
+    if (!detectedTitle && a.titleAssociations?.[0]?.name) {
+      detectedTitle = a.titleAssociations[0].name;
+    }
     const ts = a.progression?.timeUnlocked;
     const isValidTime = a.progressState === "Achieved" && ts && !String(ts).startsWith("0001-");
     const rarity = Number.parseFloat(a.rarity?.currentPercentage);
     const safeRarity = Number.isFinite(rarity) ? rarity : 50;
     const gs = Number(a.rewards?.[0]?.value ?? a.gamerscore ?? 10);
+    totalGS += gs;
     const icon = a.mediaAssets?.[0]?.url || a.imageUnlocked || "";
 
     const baseObj = {
@@ -241,6 +285,8 @@ function buildXboxRoadmap(rawList, refGamertag) {
   return {
     usedRealSession,
     refGamertag: usedRealSession ? (refGamertag || "Perfil Xbox") : null,
+    detectedTitle,
+    computedGS: totalGS,
     achievements: combined.map((a, idx) => ({ order: idx + 1, ...a }))
   };
 }
@@ -256,21 +302,37 @@ async function getOpenXblAchievements(titleId, devices = []) {
   const is360Only = devices.includes("Xbox360") && !devices.includes("XboxOne") && !devices.includes("XboxSeries");
   let bestList = [], bestTag = null, bestUnlocked = -1, lastHttp = 200, lastMsg = "";
 
-  const ownInfo = await getOwnXuidInfo();
-  lastHttp = ownInfo.status;
-  lastMsg = ownInfo.msg;
-
-  if (ownInfo.xuid) {
-    const res = await fetchXblTitleForXuid(ownInfo.xuid, titleId, is360Only);
-    lastHttp = res.status;
-    if (res.msg) lastMsg = res.msg;
-    if (res.list.length) {
-      bestList = res.list;
-      bestUnlocked = countUnlocked(res.list);
-      bestTag = "Tu perfil";
+  // 1. Consulta directa por TitleId (funciona sin necesitar haber jugado en Xbox One/Series/PC)
+  if (!is360Only) {
+    const direct = await fetchXblByTitleId(titleId);
+    lastHttp = direct.status;
+    if (direct.msg) lastMsg = direct.msg;
+    if (direct.list.length) {
+      bestList = direct.list;
+      bestUnlocked = countUnlocked(direct.list);
+      bestTag = "Catálogo Xbox Live";
     }
   }
 
+  // 2. Tu propia cuenta (para Xbox 360 o timestamps)
+  const ownInfo = await getOwnXuidInfo();
+  if (!bestList.length || bestUnlocked < 3) {
+    if (ownInfo.xuid) {
+      const res = await fetchXblTitleForXuid(ownInfo.xuid, titleId, is360Only);
+      if (res.status) lastHttp = res.status;
+      if (res.msg) lastMsg = res.msg;
+      if (res.list.length && countUnlocked(res.list) >= bestUnlocked) {
+        bestList = res.list;
+        bestUnlocked = countUnlocked(res.list);
+        bestTag = "Tu perfil";
+      }
+    } else if (!bestList.length) {
+      lastHttp = ownInfo.status;
+      lastMsg = ownInfo.msg || ("Keys: " + (ownInfo.keys || []).join(","));
+    }
+  }
+
+  // 3. Perfiles de alto Gamerscore para sacar tiempos reales o juegos Xbox 360
   if (!bestList.length || bestUnlocked < Math.max(3, Math.floor(bestList.length * 0.4))) {
     for (const gt of HUNTER_GAMERTAGS) {
       const hXuid = await getHunterXuid(gt);
@@ -289,8 +351,7 @@ async function getOpenXblAchievements(titleId, devices = []) {
 
   if (!bestList.length) {
     const extra = lastMsg ? ` (${lastMsg})` : "";
-    const diag = `OpenXBL HTTP ${lastHttp} para TitleId ${titleId}${extra}`;
-    return { achievements: [], usedRealSession: false, refGamertag: null, diag };
+    return { achievements: [], usedRealSession: false, refGamertag: null, diag: `OpenXBL HTTP ${lastHttp} para TitleId ${titleId}${extra}` };
   }
 
   const result = { ...buildXboxRoadmap(bestList, bestTag), diag: "OK" };
@@ -414,14 +475,13 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Ruta rápida para probar OpenXBL sin exponer tu clave
   if (path === "/api/xbl-test") {
     const own = await getOwnXuidInfo();
     return sendJson(res, 200, {
       hasKey: Boolean(OPENXBL_API_KEY),
-      keyPrefix: OPENXBL_API_KEY ? OPENXBL_API_KEY.slice(0, 4) + "..." : "",
       ownXuidFound: Boolean(own.xuid),
       accountStatus: own.status,
+      contentKeys: own.keys,
       accountMsg: own.msg
     });
   }
@@ -477,22 +537,26 @@ const server = http.createServer(async (req, res) => {
 
   if (path.startsWith("/api/xbox/")) {
     const tid = path.split("/").pop();
-    const item = xboxCatalog.find(x => String(x.TitleId) === String(tid)) || {
+    const catItem = xboxCatalog.find(x => String(x.TitleId) === String(tid));
+    const item = catItem || {
       TitleId: tid, Name: `Xbox Title #${tid}`, Devices: ["Xbox"], TotalAchievements: 0, TotalGamerscore: 0
     };
 
-    const base = normLoose(item.Name);
+    const xblData = await getOpenXblAchievements(item.TitleId, item.Devices || []);
+    const realTitle = catItem ? item.Name : (xblData.detectedTitle || item.Name);
+
+    const base = normLoose(realTitle);
     const siblings = base.length >= 3
       ? xboxCatalog.filter(x => normLoose(x.Name) === base).slice(0, 12).map(x => ({
           titleId: String(x.TitleId), devices: (x.Devices || []).join("/"), gs: x.TotalGamerscore || 0, achCount: x.TotalAchievements || 0
         }))
-      : [{ titleId: String(item.TitleId), devices: (item.Devices || []).join("/"), gs: item.TotalGamerscore || 0, achCount: item.TotalAchievements || 0 }];
+      : [{ titleId: String(item.TitleId), devices: (item.Devices || []).join("/"), gs: item.TotalGamerscore || xblData.computedGS || 0, achCount: item.TotalAchievements || xblData.achievements.length || 0 }];
 
-    const [xblData, appid] = await Promise.all([
-      getOpenXblAchievements(item.TitleId, item.Devices || []),
-      findSteamAppIdByName(item.Name)
-    ]);
+    if (!siblings.some(s => s.titleId === String(tid))) {
+      siblings.unshift({ titleId: String(tid), devices: "Xbox", gs: xblData.computedGS || 0, achCount: xblData.achievements.length || 0 });
+    }
 
+    const appid = await findSteamAppIdByName(realTitle);
     let steamCount = 0;
     if (appid) { try { steamCount = (await getSteamAchievements(appid)).totalAchievements; } catch {} }
 
@@ -506,15 +570,15 @@ const server = http.createServer(async (req, res) => {
       xblDiag: xblData.diag,
       versions,
       titleId: String(item.TitleId),
-      title: item.Name,
+      title: realTitle,
       developer: item.DeveloperName || item.PublisherName || "Xbox / Windows PC",
       devices: item.Devices || ["Xbox"],
       cover: rawImg.replace(/^http:\/\//i, "https://"),
       steamAppId: appid,
       xboxTotalCount: item.TotalAchievements || xblData.achievements.length || 0,
       steamTotalCount: steamCount,
-      totalGS: item.TotalGamerscore || 0,
-      estimatedHours: lastRealHour ? Math.max(1, Math.ceil(lastRealHour)) : Math.max(10, Math.round((item.TotalAchievements || 20) * 0.9)),
+      totalGS: item.TotalGamerscore || xblData.computedGS || 0,
+      estimatedHours: lastRealHour ? Math.max(1, Math.ceil(lastRealHour)) : Math.max(10, Math.round((item.TotalAchievements || xblData.achievements.length || 20) * 0.9)),
       usedRealSession: xblData.usedRealSession,
       refGamertag: xblData.refGamertag,
       achievements: xblData.achievements
@@ -564,7 +628,7 @@ const HTML_PAGE = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Xbox & Steam Roadmap v3.3</title>
+  <title>Xbox & Steam Roadmap v3.4</title>
   <style>
     :root { --bg:#070a0f; --panel:#101622; --panel2:#172030; --border:#243147; --green:#107c10; --neon:#2ecc71; --blue:#38bdf8; --purple:#a855f7; --amber:#f59e0b; --text:#f1f5f9; --muted:#94a3b8; }
     * { box-sizing:border-box; margin:0; padding:0; }
@@ -652,7 +716,7 @@ const HTML_PAGE = `<!DOCTYPE html>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand"><div class="orb">X</div><span>Xbox & Steam Roadmap</span><span class="ver-badge">v3.3</span></div>
+      <div class="brand"><div class="orb">X</div><span>Xbox & Steam Roadmap</span><span class="ver-badge">v3.4</span></div>
       <div class="search-group">
         <select id="genFilter" class="gen-select">
           <option value="all">Todas las Gen</option>
@@ -663,7 +727,7 @@ const HTML_PAGE = `<!DOCTYPE html>
           <option value="Windows PC">Windows PC</option>
         </select>
         <div class="search-wrap">
-          <input id="searchBox" class="search-input" type="text" placeholder="Escribe cualquier juego (o xbox:TITLE_ID)..." autocomplete="off" />
+          <input id="searchBox" class="search-input" type="text" placeholder="Escribe cualquier juego (o xbox:2056583125)..." autocomplete="off" />
           <div id="dropdown" class="dropdown"></div>
         </div>
       </div>
@@ -681,11 +745,11 @@ const HTML_PAGE = `<!DOCTYPE html>
 
     <div class="quick-bar">
       <span style="font-size:.82rem; color:var(--muted);">Populares:</span>
-      <button class="chip" onclick="loadVersion('steam:2273430')">BlazBlue Entropy Effect</button>
+      <button class="chip" onclick="loadVersion('xbox:2056583125')">BlazBlue Entropy Effect X (Xbox)</button>
+      <button class="chip" onclick="loadVersion('steam:2273430')">BlazBlue (Steam)</button>
       <button class="chip" onclick="loadVersion('steam:367520')">Hollow Knight</button>
       <button class="chip" onclick="loadVersion('steam:1245620')">Elden Ring</button>
       <button class="chip" onclick="loadVersion('steam:883710')">Resident Evil 2</button>
-      <button class="chip" onclick="loadVersion('steam:286690')">Metro 2033 Redux</button>
       <button class="chip" onclick="loadVersion('steam:271590')">GTA V</button>
     </div>
 
@@ -900,10 +964,10 @@ const HTML_PAGE = `<!DOCTYPE html>
 
     refreshSyncStatus();
     var p = new URLSearchParams(window.location.search);
-    loadVersion((p.get("src") || "steam") + ":" + (p.get("id") || "2273430"));
+    loadVersion((p.get("src") || "xbox") + ":" + (p.get("id") || "2056583125"));
   </script>
 </body>
 </html>`;
 
 syncXboxCatalog();
-server.listen(PORT, () => console.log(`Web v3.3 lista en http://localhost:${PORT}`));
+server.listen(PORT, () => console.log(`Web v3.4 lista en http://localhost:${PORT}`));
