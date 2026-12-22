@@ -1,0 +1,5 @@
+{
+  "name": "xbox-roadmap",
+  "type": "module",
+  "scripts": { "start": "node app.js" }
+}
