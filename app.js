@@ -19,8 +19,7 @@ const GITHUB_URLS = [
 
 const KNOWN_HOURS = {
   1245620: 90, 1174180: 175, 1091500: 85, 883710: 32,
-  367520: 55, 1240440: 30, 1551360: 70, 2050650: 45, 271590: 140,
-  2273430: 35 // BlazBlue Entropy Effect
+  367520: 55, 1240440: 30, 1551360: 70, 2050650: 45, 271590: 140, 2273430: 35
 };
 
 let xboxCatalog = [];
@@ -32,6 +31,18 @@ const CACHE_TTL = 24 * 60 * 60 * 1000;
 function sendJson(res, status, data) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(data));
+}
+
+async function safeFetchJson(url, options = {}) {
+  try {
+    const r = await fetch(url, options);
+    const text = await r.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch {}
+    return { ok: r.ok, status: r.status, data };
+  } catch (err) {
+    return { ok: false, status: 0, data: null, error: err.message };
+  }
 }
 
 function normName(name) {
@@ -48,7 +59,6 @@ function normLoose(name) {
   return normName(name).replace(/\b(redux|remastered|goty|complete|x)\b/gi, "").replace(/\s+/g, " ").trim();
 }
 
-// Distancia de edición rápida para tolerar errores de escritura (ej. "blaz bluie entrophy")
 function levenshtein(a, b) {
   if (a === b) return 0;
   if (!a.length) return b.length;
@@ -82,10 +92,7 @@ function fuzzyScore(query, title) {
   let matched = 0;
 
   for (const qt of qTokens) {
-    if (qt.length === 1) {
-      if (tTokens.includes(qt)) matched += 0.7;
-      continue;
-    }
+    if (qt.length === 1) { if (tTokens.includes(qt)) matched += 0.7; continue; }
     let best = 0;
     for (const tt of tTokens) {
       if (tt === qt) { best = 1; break; }
@@ -104,61 +111,54 @@ function fuzzyScore(query, title) {
 
 async function syncXboxCatalog() {
   for (const url of GITHUB_URLS) {
-    try {
-      const r = await fetch(url, { cache: "no-store" });
-      if (r.ok) {
-        const data = await r.json();
-        if (Array.isArray(data) && data.length) {
-          xboxCatalog = data;
-          xboxUpdatedAt = Date.now();
-          console.log(`Catálogo Xbox/PC v3.0 listo: ${data.length} títulos.`);
-          return true;
-        }
-      }
-    } catch {}
+    const res = await safeFetchJson(url, { cache: "no-store" });
+    if (res.ok && Array.isArray(res.data) && res.data.length) {
+      xboxCatalog = res.data;
+      xboxUpdatedAt = Date.now();
+      console.log(`Catálogo Xbox/PC v3.2 listo: ${res.data.length} títulos.`);
+      return true;
+    }
   }
   return false;
 }
 
+async function xblFetch(url) {
+  return safeFetchJson(url, {
+    headers: {
+      "X-Authorization": OPENXBL_API_KEY,
+      "Accept-Language": "es-ES"
+    }
+  });
+}
+
 async function getOwnXuid() {
   if (OPENXBL_XUID || !OPENXBL_API_KEY) return OPENXBL_XUID;
-  try {
-    const r = await fetch("https://api.xbl.io/v2/account", { headers: { "X-Authorization": OPENXBL_API_KEY } });
-    if (r.ok) {
-      const d = await r.json();
-      const id = d?.profileUsers?.[0]?.id;
-      if (id) OPENXBL_XUID = String(id);
-    }
-  } catch {}
+  const res = await xblFetch("https://api.xbl.io/v2/account");
+  const id = res.data?.profileUsers?.[0]?.id;
+  if (id) OPENXBL_XUID = String(id);
   return OPENXBL_XUID;
 }
 
 async function getHunterXuid(gamertag) {
   if (hunterCache.has(gamertag)) return hunterCache.get(gamertag);
-  try {
-    const r = await fetch(`https://api.xbl.io/v2/player/gamertag/${encodeURIComponent(gamertag)}`, {
-      headers: { "X-Authorization": OPENXBL_API_KEY }
-    });
-    if (r.ok) {
-      const d = await r.json();
-      const id = d?.people?.[0]?.xuid || d?.profileUsers?.[0]?.id;
-      if (id) { hunterCache.set(gamertag, String(id)); return String(id); }
-    }
-  } catch {}
-  hunterCache.set(gamertag, null);
-  return null;
+  const res = await xblFetch(`https://api.xbl.io/v2/player/gamertag/${encodeURIComponent(gamertag)}`);
+  const id = res.data?.people?.[0]?.xuid || res.data?.profileUsers?.[0]?.id || null;
+  hunterCache.set(gamertag, id ? String(id) : null);
+  return hunterCache.get(gamertag);
 }
 
+// URL oficial verificada de OpenXBL:
+// Xbox One/Series/PC: /v2/achievements/player/{xuid}/{titleId} (SIN /title/)
+// Xbox 360:           /v2/achievements/x360/{xuid}/title/{titleId}
 async function fetchXblTitleForXuid(xuid, titleId, is360Only) {
   const endpoint = is360Only
     ? `https://api.xbl.io/v2/achievements/x360/${xuid}/title/${titleId}`
     : `https://api.xbl.io/v2/achievements/player/${xuid}/${titleId}`;
-  const r = await fetch(endpoint, {
-    headers: { "X-Authorization": OPENXBL_API_KEY, "Accept-Language": "es-ES, es, en-US" }
-  });
-  if (!r.ok) return [];
-  const data = await r.json();
-  return data.achievements || [];
+  const res = await xblFetch(endpoint);
+  return {
+    list: res.ok ? (res.data?.achievements || []) : [],
+    status: res.status
+  };
 }
 
 function countUnlocked(list) {
@@ -221,60 +221,71 @@ function buildXboxRoadmap(rawList, refGamertag) {
 }
 
 async function getOpenXblAchievements(titleId, devices = []) {
-  if (!OPENXBL_API_KEY) return { achievements: [], usedRealSession: false, refGamertag: null };
+  if (!OPENXBL_API_KEY) {
+    return { achievements: [], usedRealSession: false, refGamertag: null, diag: "OPENXBL_API_KEY no configurada en Render." };
+  }
+
   const cached = xblCache.get(String(titleId));
   if (cached && Date.now() - cached.savedAt < CACHE_TTL) return cached.data;
 
   const is360Only = devices.includes("Xbox360") && !devices.includes("XboxOne") && !devices.includes("XboxSeries");
-  let bestList = [], bestTag = null, bestUnlocked = -1;
+  let bestList = [], bestTag = null, bestUnlocked = -1, lastHttp = 200;
 
   const ownXuid = await getOwnXuid();
   if (ownXuid) {
-    try {
-      const list = await fetchXblTitleForXuid(ownXuid, titleId, is360Only);
-      if (list.length) { bestList = list; bestUnlocked = countUnlocked(list); bestTag = "Tu perfil"; }
-    } catch {}
+    const res = await fetchXblTitleForXuid(ownXuid, titleId, is360Only);
+    lastHttp = res.status;
+    if (res.list.length) {
+      bestList = res.list;
+      bestUnlocked = countUnlocked(res.list);
+      bestTag = "Tu perfil";
+    }
+  } else {
+    lastHttp = 401;
   }
 
-  const needsBetterRef = !bestList.length || bestUnlocked < Math.max(3, Math.floor(bestList.length * 0.4));
-  if (needsBetterRef) {
+  if (!bestList.length || bestUnlocked < Math.max(3, Math.floor(bestList.length * 0.4))) {
     for (const gt of HUNTER_GAMERTAGS) {
       const hXuid = await getHunterXuid(gt);
       if (!hXuid || hXuid === ownXuid) continue;
-      try {
-        const list = await fetchXblTitleForXuid(hXuid, titleId, is360Only);
-        const unlocked = countUnlocked(list);
-        if (list.length && unlocked > bestUnlocked) {
-          bestList = list; bestUnlocked = unlocked; bestTag = gt;
-          if (unlocked >= Math.max(5, Math.floor(list.length * 0.75))) break;
-        }
-      } catch {}
+      const res = await fetchXblTitleForXuid(hXuid, titleId, is360Only);
+      if (res.status !== 200 && lastHttp === 200) lastHttp = res.status;
+      const unlocked = countUnlocked(res.list);
+      if (res.list.length && unlocked > bestUnlocked) {
+        bestList = res.list;
+        bestUnlocked = unlocked;
+        bestTag = gt;
+        if (unlocked >= Math.max(5, Math.floor(res.list.length * 0.75))) break;
+      }
     }
   }
 
-  if (!bestList.length) return { achievements: [], usedRealSession: false, refGamertag: null };
-  const result = buildXboxRoadmap(bestList, bestTag);
+  if (!bestList.length) {
+    let diag = `OpenXBL devolvió 0 logros para TitleId ${titleId} (HTTP ${lastHttp}).`;
+    if (lastHttp === 401) diag = "OpenXBL rechazó tu OPENXBL_API_KEY (HTTP 401). Revísala en Render → Environment.";
+    else if (lastHttp === 429) diag = "Límite horario de OpenXBL alcanzado (HTTP 429). Espera unos minutos.";
+    else if (lastHttp === 404) diag = `Xbox Live devolvió HTTP 404 para el TitleId ${titleId}.`;
+    return { achievements: [], usedRealSession: false, refGamertag: null, diag };
+  }
+
+  const result = { ...buildXboxRoadmap(bestList, bestTag), diag: "OK" };
   xblCache.set(String(titleId), { savedAt: Date.now(), data: result });
   return result;
 }
 
-// Búsqueda tolerante a errores en Steam Store
 async function searchSteamSmart(query) {
   const tryTerms = [query];
   const tokens = query.toLowerCase().replace(/[^a-z0-9\s]/g, " ").trim().split(/\s+/).filter(t => t.length >= 3);
-  if (tokens.length >= 1) tryTerms.push(tokens[0].slice(0, 4)); // Ej. "blaz" encuentra "BlazBlue"
+  if (tokens.length >= 1) tryTerms.push(tokens[0].slice(0, 4));
   if (tokens.length >= 2) tryTerms.push(tokens[1].slice(0, 4));
 
   const seen = new Map();
   for (const term of tryTerms) {
-    try {
-      const r = await fetch(`https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(term)}&l=spanish&cc=US`);
-      const data = await r.json();
-      for (const item of (data.items || [])) {
-        if (!seen.has(item.id)) seen.set(item.id, item);
-      }
-      if (seen.size >= 5 && term === query) break;
-    } catch {}
+    const res = await safeFetchJson(`https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(term)}&l=spanish&cc=US`);
+    for (const item of (res.data?.items || [])) {
+      if (!seen.has(item.id)) seen.set(item.id, item);
+    }
+    if (seen.size >= 5 && term === query) break;
   }
 
   return [...seen.values()]
@@ -300,18 +311,14 @@ async function getSteamAchievements(appid) {
   if (cached && Date.now() - cached.savedAt < CACHE_TTL) return cached.data;
 
   const [detailsRes, achRes, globalRes] = await Promise.all([
-    fetch(`https://store.steampowered.com/api/appdetails?appids=${appid}&l=spanish`),
-    fetch(`https://api.steampowered.com/IPlayerService/GetGameAchievements/v1/?appid=${appid}&language=spanish`),
-    fetch(`https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid=${appid}&format=json`)
+    safeFetchJson(`https://store.steampowered.com/api/appdetails?appids=${appid}&l=spanish`),
+    safeFetchJson(`https://api.steampowered.com/IPlayerService/GetGameAchievements/v1/?appid=${appid}&language=spanish`),
+    safeFetchJson(`https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid=${appid}&format=json`)
   ]);
 
-  const detailsJson = await detailsRes.json();
-  const achJson = await achRes.json();
-  const globalJson = await globalRes.json();
-
-  const appData = detailsJson?.[String(appid)]?.data;
-  const rawAch = achJson?.response?.achievements || achJson?.achievements || [];
-  const globalList = globalJson?.achievementpercentages?.achievements || [];
+  const appData = detailsRes.data?.[String(appid)]?.data;
+  const rawAch = achRes.data?.response?.achievements || achRes.data?.achievements || [];
+  const globalList = globalRes.data?.achievementpercentages?.achievements || [];
 
   const pctMap = new Map();
   for (const g of globalList) pctMap.set(String(g.name || "").toLowerCase(), Number.parseFloat(g.percent) || 0);
@@ -351,11 +358,11 @@ async function getSteamAchievements(appid) {
     achievements
   };
 
-  steamCache.set(appid, { savedAt: Date.now(), data: payload });
+  if (achievements.length) steamCache.set(appid, { savedAt: Date.now(), data: payload });
   return payload;
 }
 
-function buildVersionDropdown(title, currentKey, xboxSiblings, steamAppId, steamCount) {
+function buildVersionDropdown(xboxSiblings, steamAppId, steamCount) {
   const options = [];
   for (const x of xboxSiblings) {
     options.push({
@@ -393,19 +400,18 @@ const server = http.createServer(async (req, res) => {
     if (q.length < 2) return sendJson(res, 200, []);
 
     const results = [];
-    if (/^\d+$/.test(q)) {
+    if (/^xbox:\d+$/i.test(q)) {
+      const tid = q.split(":")[1];
+      results.push({ source: "xbox", titleId: tid, title: "Abrir Xbox TitleId #" + tid, sub: "Consulta directa a Xbox Live", score: 100 });
+    } else if (/^\d+$/.test(q)) {
       results.push({ source: "steam", appid: Number(q), title: "Abrir AppID Steam #" + q, sub: "Directo", score: 100 });
     }
 
-    // Búsqueda tolerante a errores en XboxTitleIDs.json
     const scoredXbox = [];
     for (const x of xboxCatalog) {
       const devs = (x.Devices || []).join(" ");
       if (gen !== "all" && !devs.toLowerCase().includes(gen.replace(/\s+/g, "").toLowerCase())) continue;
-      if (String(x.TitleId) === q) {
-        scoredXbox.push({ x, score: 100 });
-        continue;
-      }
+      if (String(x.TitleId) === q) { scoredXbox.push({ x, score: 100 }); continue; }
       const sc = fuzzyScore(q, x.Name);
       if (sc >= 45) scoredXbox.push({ x, score: sc });
     }
@@ -424,13 +430,7 @@ const server = http.createServer(async (req, res) => {
     if (gen === "all" || gen === "Windows PC") {
       const steamItems = await searchSteamSmart(q);
       for (const s of steamItems.slice(0, 10)) {
-        results.push({
-          source: "steam",
-          appid: s.id,
-          title: s.name,
-          sub: `🎮 STEAM • AppID ${s.id}`,
-          score: s.score
-        });
+        results.push({ source: "steam", appid: s.id, title: s.name, sub: `🎮 STEAM • AppID ${s.id}`, score: s.score });
       }
     }
 
@@ -438,10 +438,12 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, results.slice(0, 25));
   }
 
+  // RUTA XBOX ESTRICTA: NUNCA devuelve logros de Steam mezclados
   if (path.startsWith("/api/xbox/")) {
     const tid = path.split("/").pop();
-    const item = xboxCatalog.find(x => String(x.TitleId) === String(tid));
-    if (!item) return sendJson(res, 404, { error: "TitleId no encontrado." });
+    const item = xboxCatalog.find(x => String(x.TitleId) === String(tid)) || {
+      TitleId: tid, Name: `Xbox Title #${tid}`, Devices: ["Xbox"], TotalAchievements: 0, TotalGamerscore: 0
+    };
 
     const base = normLoose(item.Name);
     const siblings = base.length >= 3
@@ -455,16 +457,19 @@ const server = http.createServer(async (req, res) => {
       findSteamAppIdByName(item.Name)
     ]);
 
-    let steamInfo = null;
-    if (appid) { try { steamInfo = await getSteamAchievements(appid); } catch {} }
+    let steamCount = 0;
+    if (appid) {
+      try { steamCount = (await getSteamAchievements(appid)).totalAchievements; } catch {}
+    }
 
     const rawImg = item.DisplayImageHighQuality || item.DisplayImage || "";
     const lastRealHour = xblData.achievements.filter(a => a.realHours != null).pop()?.realHours;
-    const versions = buildVersionDropdown(item.Name, `xbox:${item.TitleId}`, siblings, appid, steamInfo?.totalAchievements || 0);
+    const versions = buildVersionDropdown(siblings, appid, steamCount);
 
     return sendJson(res, 200, {
       currentVersionKey: `xbox:${item.TitleId}`,
-      activeMode: xblData.achievements.length ? "xbox" : (steamInfo?.achievements?.length ? "steam" : "none"),
+      activeMode: "xbox",
+      xblDiag: xblData.diag,
       versions,
       titleId: String(item.TitleId),
       title: item.Name,
@@ -473,50 +478,48 @@ const server = http.createServer(async (req, res) => {
       cover: rawImg.replace(/^http:\/\//i, "https://"),
       steamAppId: appid,
       xboxTotalCount: item.TotalAchievements || xblData.achievements.length || 0,
-      steamTotalCount: steamInfo?.totalAchievements || 0,
+      steamTotalCount: steamCount,
       totalGS: item.TotalGamerscore || 0,
-      estimatedHours: lastRealHour ? Math.max(1, Math.ceil(lastRealHour)) : (steamInfo?.estimatedHours || Math.max(10, Math.round((item.TotalAchievements || 20) * 0.9))),
+      estimatedHours: lastRealHour ? Math.max(1, Math.ceil(lastRealHour)) : Math.max(10, Math.round((item.TotalAchievements || 20) * 0.9)),
       usedRealSession: xblData.usedRealSession,
       refGamertag: xblData.refGamertag,
-      achievements: xblData.achievements.length ? xblData.achievements : (steamInfo?.achievements || [])
+      achievements: xblData.achievements
     });
   }
 
+  // RUTA STEAM ESTRICTA
   if (path.startsWith("/api/steam/")) {
     const appid = Number.parseInt(path.split("/").pop(), 10);
     if (!appid) return sendJson(res, 400, { error: "AppID inválido" });
-    try {
-      const info = await getSteamAchievements(appid);
-      const base = normLoose(info.title);
-      const matchedXbox = base.length >= 3
-        ? xboxCatalog.filter(x => normLoose(x.Name) === base).slice(0, 12).map(x => ({
-            titleId: String(x.TitleId), devices: (x.Devices || []).join("/"), gs: x.TotalGamerscore || 0, achCount: x.TotalAchievements || 0
-          }))
-        : [];
+    const info = await getSteamAchievements(appid);
+    const base = normLoose(info.title);
+    const matchedXbox = base.length >= 3
+      ? xboxCatalog.filter(x => normLoose(x.Name) === base).slice(0, 12).map(x => ({
+          titleId: String(x.TitleId), devices: (x.Devices || []).join("/"), gs: x.TotalGamerscore || 0, achCount: x.TotalAchievements || 0
+        }))
+      : [];
 
-      const versions = buildVersionDropdown(info.title, `steam:${appid}`, matchedXbox, appid, info.totalAchievements);
+    const versions = buildVersionDropdown(matchedXbox, appid, info.totalAchievements);
 
-      return sendJson(res, 200, {
-        currentVersionKey: `steam:${appid}`,
-        activeMode: "steam",
-        versions,
-        titleId: `Steam #${appid}`,
-        title: info.title,
-        developer: info.developer,
-        devices: ["Steam / Multiplataforma"],
-        cover: `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appid}/library_600x900_2x.jpg`,
-        steamAppId: appid,
-        xboxTotalCount: matchedXbox[0]?.achCount || 0,
-        steamTotalCount: info.totalAchievements,
-        totalGS: matchedXbox[0]?.gs || 1000,
-        estimatedHours: info.estimatedHours,
-        usedRealSession: false,
-        refGamertag: null,
-        achievements: info.achievements
-      });
-    } catch (err) {
-      return sendJson(res, 500, { error: "Error cargando logros: " + err.message });
-    }
+    return sendJson(res, 200, {
+      currentVersionKey: `steam:${appid}`,
+      activeMode: "steam",
+      xblDiag: null,
+      versions,
+      titleId: `Steam #${appid}`,
+      title: info.title,
+      developer: info.developer,
+      devices: ["Steam / Multiplataforma"],
+      cover: `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appid}/library_600x900_2x.jpg`,
+      steamAppId: appid,
+      xboxTotalCount: matchedXbox[0]?.achCount || 0,
+      steamTotalCount: info.totalAchievements,
+      totalGS: matchedXbox[0]?.gs || 1000,
+      estimatedHours: info.estimatedHours,
+      usedRealSession: false,
+      refGamertag: null,
+      achievements: info.achievements
+    });
   }
 
   res.writeHead(404);
@@ -528,7 +531,7 @@ const HTML_PAGE = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Xbox & Steam Roadmap v3.0</title>
+  <title>Xbox & Steam Roadmap v3.2</title>
   <style>
     :root { --bg:#070a0f; --panel:#101622; --panel2:#172030; --border:#243147; --green:#107c10; --neon:#2ecc71; --blue:#38bdf8; --purple:#a855f7; --amber:#f59e0b; --text:#f1f5f9; --muted:#94a3b8; }
     * { box-sizing:border-box; margin:0; padding:0; }
@@ -562,13 +565,9 @@ const HTML_PAGE = `<!DOCTYPE html>
     .case-ftr { background:#0a0e14; padding:.32rem; font-size:.66rem; color:var(--neon); font-weight:700; text-align:center; border-top:1px solid var(--border); }
     .title { font-size:1.9rem; font-weight:800; line-height:1.15; }
     .sub { color:var(--muted); font-size:.9rem; margin:.35rem 0 .9rem; }
-
-    /* MENÚ DESPLEGABLE ÚNICO DE STACKS Y VERSIONES */
     .version-box { background:rgba(7,10,15,.72); border:1px solid var(--neon); border-radius:11px; padding:.75rem .95rem; margin-bottom:1rem; }
     .version-lbl { font-size:.76rem; color:var(--neon); text-transform:uppercase; font-weight:800; margin-bottom:.4rem; letter-spacing:.04em; }
     .version-select { width:100%; background:#0a111c; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:.6rem .8rem; font-size:.92rem; font-weight:600; cursor:pointer; }
-    .version-select:focus { outline:none; border-color:var(--neon); }
-
     .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:.7rem; }
     .kpi { background:rgba(7,10,15,.72); border:1px solid var(--border); border-radius:10px; padding:.65rem .85rem; }
     .kpi-v { font-size:1.12rem; font-weight:800; }
@@ -620,7 +619,7 @@ const HTML_PAGE = `<!DOCTYPE html>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand"><div class="orb">X</div><span>Xbox & Steam Roadmap</span><span class="ver-badge">v3.0</span></div>
+      <div class="brand"><div class="orb">X</div><span>Xbox & Steam Roadmap</span><span class="ver-badge">v3.2</span></div>
       <div class="search-group">
         <select id="genFilter" class="gen-select">
           <option value="all">Todas las Gen</option>
@@ -631,7 +630,7 @@ const HTML_PAGE = `<!DOCTYPE html>
           <option value="Windows PC">Windows PC</option>
         </select>
         <div class="search-wrap">
-          <input id="searchBox" class="search-input" type="text" placeholder="Escribe cualquier juego (tolera errores)..." autocomplete="off" />
+          <input id="searchBox" class="search-input" type="text" placeholder="Escribe cualquier juego (o xbox:TITLE_ID)..." autocomplete="off" />
           <div id="dropdown" class="dropdown"></div>
         </div>
       </div>
@@ -697,7 +696,7 @@ const HTML_PAGE = `<!DOCTYPE html>
         var d = await r.json();
         if (d.count) {
           var dt = new Date(d.updatedAt).toLocaleString("es-PE", { dateStyle: "medium", timeStyle: "short" });
-          var xblTxt = d.openXblActive ? " • ❎ OpenXBL Activo" : " • ❎ OpenXBL sin clave";
+          var xblTxt = d.openXblActive ? " • ❎ OpenXBL Activo" : " • ⚠️ OpenXBL sin clave";
           document.getElementById("syncStatus").innerHTML = '<span style="color:var(--neon)">✔ ' + d.count.toLocaleString() + ' títulos Xbox/PC' + xblTxt + ' — ' + esc(dt) + '</span>';
         }
       } catch {}
@@ -808,12 +807,12 @@ const HTML_PAGE = `<!DOCTYPE html>
 
       var list = currentData.achievements || [];
       var banner = "";
-      if (currentData.activeMode === "xbox") {
+      if (currentData.activeMode === "xbox" && list.length) {
         banner = currentData.usedRealSession
           ? '<div class="diff-banner diff-ok">⏱ <strong>Lista oficial de Xbox Live (' + list.length + ' logros) + Tiempos reales de "' + esc(currentData.refGamertag) + '".</strong></div>'
           : '<div class="diff-banner diff-ok">❎ <strong>Lista oficial de Xbox Live (' + list.length + ' logros)</strong> ordenada por rareza global real.</div>';
       } else if (currentData.activeMode === "steam" && currentData.xboxTotalCount > 0 && currentData.xboxTotalCount !== currentData.steamTotalCount) {
-        banner = '<div class="diff-banner diff-warn">⚠️ <strong>Diferencia de lista:</strong> Xbox tiene <strong>' + currentData.xboxTotalCount + ' logros</strong>, mientras Steam tiene <strong>' + currentData.steamTotalCount + '</strong>. Cambia en el menú desplegable arriba si activaste OpenXBL.</div>';
+        banner = '<div class="diff-banner diff-warn">⚠️ <strong>Diferencia de lista:</strong> Xbox tiene <strong>' + currentData.xboxTotalCount + ' logros</strong>, mientras Steam tiene <strong>' + currentData.steamTotalCount + '</strong>.</div>';
       } else if (currentData.activeMode === "steam") {
         banner = '<div class="diff-banner">🎮 <strong>Mostrando lista de Steam (' + list.length + ' logros).</strong></div>';
       }
@@ -827,7 +826,9 @@ const HTML_PAGE = `<!DOCTYPE html>
     function renderTimeline() {
       var list = currentData.achievements || [];
       if (!list.length) {
-        document.getElementById("timeline").innerHTML = '<div class="msg">Este título no devolvió logros individuales en las fuentes públicas consultadas.</div>';
+        var reason = currentData.xblDiag ? "<br><br><strong>Motivo técnico:</strong> " + esc(currentData.xblDiag) : "";
+        var steamBtn = currentData.steamAppId ? '<br><br><button class="btn-sec" onclick="loadVersion(\\'steam:' + currentData.steamAppId + '\\')">🎮 Cambiar manualmente a la versión de Steam (' + currentData.steamTotalCount + ' logros)</button>' : "";
+        document.getElementById("timeline").innerHTML = '<div class="msg">❎ Esta versión de Xbox no devolvió logros individuales.' + reason + steamBtn + '</div>';
         return;
       }
 
@@ -872,4 +873,4 @@ const HTML_PAGE = `<!DOCTYPE html>
 </html>`;
 
 syncXboxCatalog();
-server.listen(PORT, () => console.log(`Web v3.0 lista en http://localhost:${PORT}`));
+server.listen(PORT, () => console.log(`Web v3.2 lista en http://localhost:${PORT}`));
